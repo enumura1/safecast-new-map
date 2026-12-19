@@ -3228,12 +3228,14 @@ func (db *Database) GetLatestRealtimeByBounds(ctx context.Context, minLat, minLo
 SELECT id,device_id,transport,device_name,tube,country,value,unit,lat,lon,measured_at,extra
 FROM realtime_measurements
 WHERE lat BETWEEN $1 AND $2 AND lon BETWEEN $3 AND $4
+  AND (measured_at >= $5 OR measured_at IS NULL)
 ORDER BY device_id,fetched_at DESC;`
 	default:
 		query = `
 SELECT id,device_id,transport,device_name,tube,country,value,unit,lat,lon,measured_at,extra
 FROM realtime_measurements
 WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?
+  AND (measured_at >= ? OR measured_at IS NULL)
 ORDER BY device_id,fetched_at DESC;`
 	}
 
@@ -3245,15 +3247,18 @@ ORDER BY device_id,fetched_at DESC;`
 	defer cancel()
 
 	err := db.withSerializedConnectionFor(ctx, WorkloadWebRead, func(jobCtx context.Context, conn *sql.DB) error {
-		rows, err := conn.QueryContext(jobCtx, query, minLat, maxLat, minLon, maxLon)
+		const daySeconds = int64(24 * time.Hour / time.Second)
+		// Skip rows already stale when the query starts. Keep the existing
+		// cutoff after opening the cursor so rows near the boundary behave
+		// the same if the query itself takes time.
+		queryCutoff := time.Now().Unix() - daySeconds
+		rows, err := conn.QueryContext(jobCtx, query, minLat, maxLat, minLon, maxLon, queryCutoff)
 		if err != nil {
 			return fmt.Errorf("query realtime: %w", err)
 		}
 		defer rows.Close()
 
 		now := time.Now().Unix()
-		const daySeconds = int64((24 * time.Hour) / time.Second)
-
 		seen := make(map[string]bool)
 		for rows.Next() {
 			var (
